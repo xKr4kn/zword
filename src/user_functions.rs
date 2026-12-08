@@ -155,3 +155,25 @@ pub fn define(session: &Session<'_>, address: u64, name: Option<&str>) -> Result
         "index": "invalidated; the next query rebuilds with the defined starts",
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_many_roundtrips_sorts_and_renames() {
+        let root = std::env::temp_dir().join(format!("zword-user-fn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "00".repeat(32);
+        add_many(&root, &id, vec![(0x20, Some("b".into())), (0x10, Some("a".into()))])
+            .expect("add");
+        let rows = load(&root, &id).expect("load");
+        assert_eq!(
+            rows,
+            vec![(0x10, Some("a".into())), (0x20, Some("b".into()))]
+        );
+        add_many(&root, &id, vec![(0x20, Some("c".into()))]).expect("rename");
+        assert_eq!(load(&root, &id).expect("load")[1].1.as_deref(), Some("c"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
