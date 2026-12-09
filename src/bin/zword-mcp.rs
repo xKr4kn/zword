@@ -9085,7 +9085,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer decompile, which also saves the graph. Persist a bounded reachable-disassembly graph starting at a virtual address in a supported imported native executable such as Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32, or PlayStation 2 R5900 ELF32 EABI64. The graph and function boundaries are inferred."
+        description = "Prefer decompile, which also saves the graph. Persist a bounded reachable-disassembly graph starting at a virtual address in a supported imported native executable such as Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32, or PlayStation 2 R5900 ELF32 EABI64. The graph and function boundaries are inferred. For a container member, pass image (a kext bundle id, dyld image or slice) or select the member first."
     )]
     async fn analyze_function(
         &self,
@@ -10013,7 +10013,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address."
+        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. For a container member, select it first (kernelcache_select_kext, dyld-select or macho-slice-select) and pass its binary_id; this read-only tool does not import."
     )]
     async fn instructions_at(
         &self,

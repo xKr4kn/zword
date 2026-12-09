@@ -1711,7 +1711,11 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         offset: usize,
         /// Pseudocode bytes to return before paging, up to 1048576.
-        #[arg(long, default_value_t = onecall::DEFAULT_DECOMPILE_BYTES)]
+        #[arg(
+            long,
+            alias = "decompile-bytes",
+            default_value_t = onecall::DEFAULT_DECOMPILE_BYTES
+        )]
         max_bytes: usize,
         /// Return source bytes per line and a control address for conditional lines.
         #[arg(long)]
@@ -5356,6 +5360,30 @@ mod p0_cli_tests {
                 assert_eq!(store, std::path::PathBuf::from(".zword"));
                 assert_eq!(max_bytes, 4 * 1024 * 1024 * 1024);
                 assert!(!dry_run);
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
+    fn decompile_accepts_decompile_bytes_alias() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "zword",
+                    "decompile",
+                    "/bin/ls",
+                    "0x1000",
+                    "--decompile-bytes",
+                    "4096",
+                ])
+                .expect("alias parses");
+                let Command::Decompile { max_bytes, .. } = cli.command else {
+                    panic!("expected decompile");
+                };
+                assert_eq!(max_bytes, 4096);
             })
             .expect("spawn")
             .join()
