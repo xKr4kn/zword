@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::onecall::Session;
 use crate::store::object_directory;
@@ -70,11 +70,7 @@ pub fn load(root: &Path, binary_id: &str) -> Result<Vec<(u64, Option<String>)>> 
 ///
 /// # Errors
 /// Fails when the sidecar cannot be written or the index cannot be removed.
-pub fn add_many(
-    root: &Path,
-    binary_id: &str,
-    rows: Vec<(u64, Option<String>)>,
-) -> Result<usize> {
+pub fn add_many(root: &Path, binary_id: &str, rows: Vec<(u64, Option<String>)>) -> Result<usize> {
     let mut existing = load(root, binary_id)?;
     for (address, name) in rows {
         match existing.iter_mut().find(|(known, _)| *known == address) {
@@ -107,12 +103,7 @@ pub fn add_many(
 ///
 /// # Errors
 /// Fails when the sidecar cannot be written.
-pub fn add(
-    root: &Path,
-    binary_id: &str,
-    address: u64,
-    name: Option<String>,
-) -> Result<usize> {
+pub fn add(root: &Path, binary_id: &str, address: u64, name: Option<String>) -> Result<usize> {
     add_many(root, binary_id, vec![(address, name)])
 }
 
@@ -120,10 +111,7 @@ pub fn add(
 ///
 /// # Errors
 /// Fails when the definitions cannot be persisted.
-pub fn define_many(
-    session: &Session<'_>,
-    rows: Vec<(u64, Option<String>)>,
-) -> Result<Value> {
+pub fn define_many(session: &Session<'_>, rows: Vec<(u64, Option<String>)>) -> Result<Value> {
     let requested = rows.len();
     let definitions = add_many(session.root, session.binary_id, rows)?;
     Ok(json!({
@@ -165,8 +153,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("zword-user-fn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let id = "00".repeat(32);
-        add_many(&root, &id, vec![(0x20, Some("b".into())), (0x10, Some("a".into()))])
-            .expect("add");
+        add_many(
+            &root,
+            &id,
+            vec![(0x20, Some("b".into())), (0x10, Some("a".into()))],
+        )
+        .expect("add");
         let rows = load(&root, &id).expect("load");
         assert_eq!(
             rows,

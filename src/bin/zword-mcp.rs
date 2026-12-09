@@ -22043,6 +22043,9 @@ mod tests {
                 limit,
                 named_only,
                 from: from.map(str::to_owned),
+                name: None,
+                name_contains: None,
+                ignore_case: false,
             }))
         };
         let first = structured(list(None, Some(2), None, false).await);

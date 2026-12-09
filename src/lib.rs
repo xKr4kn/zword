@@ -87,7 +87,6 @@ mod dyld_warm;
 pub mod elf_rel;
 pub mod fileset_view;
 pub mod function_index;
-pub mod user_functions;
 mod go_moduledata;
 pub mod go_pclntab;
 mod go_pe;
@@ -97,6 +96,7 @@ pub mod ident;
 pub mod image;
 pub mod img4;
 pub mod img4_decode;
+pub mod user_functions;
 // Apple boot-chain, SEP and platform firmware formats.
 pub mod build_manifest;
 pub mod build_manifest_plist;
