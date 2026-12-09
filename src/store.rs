@@ -1871,7 +1871,7 @@ fn mac_private_container(path: &Path) -> Result<File> {
     let directory = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialDirectory)?;
     ensure!(
         trust::owned_private(&directory.metadata()?, true),
-        "store directory is not private to this user"
+        "store directory is not private to this user: use a directory only you can access (mode 700), for example $HOME/.zword, or pass --store <private path>"
     );
     Ok(directory)
 }
@@ -1884,7 +1884,7 @@ fn mac_private_created_file(file: &File) -> Result<()> {
     macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
-        "new store file is not private to this user"
+        "new store file is not private to this user: the store directory must be private to this user (mode 700); pass --store <private path>"
     );
     Ok(())
 }
@@ -1909,7 +1909,7 @@ fn mac_private_existing_file(path: &Path) -> Result<File> {
     let file = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
-        "store file is not private to this user"
+        "store file is not private to this user: the store file must be private to this user (mode 600); pass --store <private path>"
     );
     Ok(file)
 }
@@ -7297,5 +7297,174 @@ mod tests {
         drop(guard);
         let _ = fs::remove_dir_all(&scratch);
         Ok(())
+    }
+}
+
+/// One binary object removed by [`gc_objects`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovedObject {
+    pub binary_id: String,
+    pub bytes: u64,
+}
+
+/// What [`gc_objects`] removed, or would remove in a dry run.
+#[derive(Debug, Clone, Serialize)]
+pub struct GcReport {
+    pub removed: Vec<RemovedObject>,
+    pub kept_objects: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub dry_run: bool,
+}
+
+/// Remove the least recently used binary objects under `root/objects` until
+/// the objects total at most `max_bytes`. Only `<2 hex>/<64 hex>` object
+/// directories are considered; anything else is left alone. A dry run reports
+/// without removing.
+pub fn gc_objects(root: &Path, max_bytes: u64, dry_run: bool) -> Result<GcReport> {
+    let objects = root.join("objects");
+    let mut found = Vec::new();
+    let prefixes = match fs::read_dir(&objects) {
+        Ok(prefixes) => prefixes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GcReport {
+                removed: Vec::new(),
+                kept_objects: 0,
+                bytes_before: 0,
+                bytes_after: 0,
+                dry_run,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for prefix in prefixes {
+        let prefix = prefix?;
+        if !prefix.file_type()?.is_dir() {
+            continue;
+        }
+        let prefix_name = prefix.file_name();
+        let prefix_name = prefix_name.to_string_lossy();
+        if prefix_name.len() != 2 || !prefix_name.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        for object in fs::read_dir(prefix.path())? {
+            let object = object?;
+            if !object.file_type()?.is_dir() {
+                continue;
+            }
+            let object_name = object.file_name();
+            let object_name = object_name.to_string_lossy();
+            if object_name.len() != 64 || !object_name.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let modified = object
+                .metadata()?
+                .modified()
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let path = object.path();
+            found.push((object_name.to_string(), dir_size(&path)?, path, modified));
+        }
+    }
+    let bytes_before: u64 = found.iter().map(|entry| entry.1).sum();
+    let object_count = found.len();
+    found.sort_by_key(|entry| entry.3);
+    let mut bytes_after = bytes_before;
+    let mut removed = Vec::new();
+    for (binary_id, bytes, path, _) in found {
+        if bytes_after <= max_bytes {
+            break;
+        }
+        if !dry_run {
+            fs::remove_dir_all(&path)?;
+        }
+        bytes_after = bytes_after.saturating_sub(bytes);
+        removed.push(RemovedObject { binary_id, bytes });
+    }
+    if !dry_run {
+        // Drop prefix directories the removals emptied.
+        if let Ok(prefixes) = fs::read_dir(&objects) {
+            for prefix in prefixes.flatten() {
+                let _ = fs::remove_dir(prefix.path());
+            }
+        }
+    }
+    Ok(GcReport {
+        kept_objects: object_count - removed.len(),
+        removed,
+        bytes_before,
+        bytes_after,
+        dry_run,
+    })
+}
+
+/// Total size of the regular files below `path`; symbolic links are not
+/// followed.
+fn dir_size(path: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_dir() {
+            total += dir_size(&entry.path())?;
+        } else if metadata.file_type().is_file() {
+            total += metadata.len();
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "zword-gc-{}-{}-{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn object(root: &Path, id: &str, bytes: usize) -> std::path::PathBuf {
+        let path = root.join("objects").join(&id[..2]).join(id);
+        fs::create_dir_all(path.join("functions")).unwrap();
+        fs::write(path.join("functions").join("payload"), vec![0u8; bytes]).unwrap();
+        path
+    }
+
+    #[test]
+    fn gc_removes_oldest_objects_over_the_cap() {
+        let root = scratch("lru");
+        let old = "aa".repeat(32);
+        let new = "bb".repeat(32);
+        object(&root, &old, 100);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        object(&root, &new, 100);
+        let report = gc_objects(&root, 100, false).unwrap();
+        assert_eq!(report.removed.len(), 1, "{report:?}");
+        assert_eq!(report.removed[0].binary_id, old);
+        assert!(!root.join("objects").join(&old[..2]).join(&old).exists());
+        assert!(root.join("objects").join(&new[..2]).join(&new).exists());
+        assert_eq!(report.bytes_after, 100);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_dry_run_removes_nothing() {
+        let root = scratch("dry");
+        let id = "cc".repeat(32);
+        object(&root, &id, 100);
+        let report = gc_objects(&root, 0, true).unwrap();
+        assert_eq!(report.removed.len(), 1, "{report:?}");
+        assert!(root.join("objects").join(&id[..2]).join(&id).exists());
+        assert_eq!(report.bytes_after, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

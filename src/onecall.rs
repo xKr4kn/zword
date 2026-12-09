@@ -2594,6 +2594,12 @@ pub struct FunctionListing {
     /// Start at the first function at or above this address; `offset`
     /// counts from there.
     pub from: Option<u64>,
+    /// Keep only functions whose name equals this one.
+    pub name: Option<String>,
+    /// Keep only functions whose name contains this text.
+    pub name_contains: Option<String>,
+    /// Match `name` and `name_contains` without regard to ASCII case.
+    pub ignore_case: bool,
 }
 
 /// Page through the function index in address order, without a sweep. The
@@ -2658,6 +2664,25 @@ pub fn preview_function_inventory(
     Ok(result)
 }
 
+fn name_matches(listing: &FunctionListing, name: &str) -> bool {
+    if let Some(exact) = &listing.name {
+        return if listing.ignore_case {
+            name.eq_ignore_ascii_case(exact)
+        } else {
+            name == exact.as_str()
+        };
+    }
+    if let Some(part) = &listing.name_contains {
+        return if listing.ignore_case {
+            name.to_ascii_lowercase()
+                .contains(&part.to_ascii_lowercase())
+        } else {
+            name.contains(part.as_str())
+        };
+    }
+    true
+}
+
 fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Result<Value> {
     // Functions are stored in address order.
     let first = match listing.from {
@@ -2675,16 +2700,24 @@ fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Resul
         }
         None => 0,
     };
+    let filtering = listing.named_only || listing.name.is_some() || listing.name_contains.is_some();
     let selected = |ordinal: &usize| {
-        !listing.named_only || index.function_name(&index.function(*ordinal)).is_some()
+        let name = index.function_name(&index.function(*ordinal));
+        if listing.named_only && name.is_none() {
+            return false;
+        }
+        match (&listing.name, &listing.name_contains) {
+            (None, None) => true,
+            _ => name.is_some_and(|name| name_matches(listing, name.name)),
+        }
     };
-    let total = if listing.named_only {
+    let total = if filtering {
         (first..index.len()).filter(selected).count()
     } else {
         index.len() - first
     };
     ensure!(listing.offset <= total, "offset exceeds total {total}");
-    let (first_ordinal, remaining_offset) = if listing.named_only {
+    let (first_ordinal, remaining_offset) = if filtering {
         (first, listing.offset)
     } else {
         (first + listing.offset, 0)
@@ -5168,6 +5201,7 @@ fn attached(decompiled: Value) -> Value {
         "next_offset",
         "next_call",
         "complete_text",
+        "partial_reasons",
         "message",
         "preparing",
     ] {
@@ -5801,6 +5835,13 @@ fn decompile_function(
             decomp_store::MAX_DECOMPILATION_PAGE_LINES,
         )?;
     }
+    // An empty rendered body is not a complete lift when the function has
+    // instructions beyond a bare return: the pseudocode would read as
+    // `void f() {}` while the body was not lifted (upstream issue #10).
+    let body_empty = returned.iter().skip(1).all(|line| {
+        let text = line.text.trim();
+        text.is_empty() || text == "}"
+    });
     let next_offset = (full || at < line_count).then_some(at);
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
@@ -5908,6 +5949,18 @@ fn decompile_function(
              unresolved effects of a partial result. Use callers, callees, or xrefs with the \
              same address to move through the call graph.",
     });
+    if let Some(reason) = empty_body_partial_reason(
+        result["status"].as_str().unwrap_or_default(),
+        body_empty,
+        result["complete_text"].as_bool().unwrap_or(false),
+        quick.graph.instruction_count as u64,
+    ) {
+        result["status"] = json!("partial");
+        result["complete_text"] = json!(false);
+        result["decompilation"]["status"] = json!("partial");
+        result["decompilation"]["partial_reasons"] = json!([reason]);
+        result["partial_reasons"] = json!([reason]);
+    }
     Ok(result)
 }
 
@@ -5942,6 +5995,22 @@ fn combined_analysis_status(
     } else {
         "complete"
     }
+}
+
+/// Why an answer with an empty rendered body is not a complete lift, when the
+/// function has any instruction beyond a bare return (upstream issue #10).
+/// `None` when the answer is complete as it stands.
+fn empty_body_partial_reason(
+    status: &str,
+    body_empty: bool,
+    complete_text: bool,
+    instruction_count: u64,
+) -> Option<String> {
+    (status == "complete" && complete_text && body_empty && instruction_count > 1).then(|| {
+        format!(
+            "the rendered body is empty although the function has {instruction_count} instructions; the lift may be incomplete"
+        )
+    })
 }
 
 /// Most unmodeled instructions a decompilation answer names.
@@ -6268,6 +6337,7 @@ mod brief {
                 "image_entry",
                 "pe_export",
                 "complete_text",
+                "partial_reasons",
                 "next_offset",
                 "next_call",
                 "pseudocode",
@@ -9916,12 +9986,18 @@ mod tests {
             brief["decompiled"][0]["next_call"],
             attached[0]["next_call"]
         );
-        // With room for all of them every attachment is whole.
+        // With room for all of them the text of every attachment is whole.
+        // 0x1030 returns a constant that the renderer drops, so its empty
+        // body is not a complete lift and it says so.
         let mut answer = json!({"status": "complete"});
         attach_decompilations(&session, &mut answer, None, &[0x1000, 0x1030], 4096, 8192).unwrap();
-        for row in answer["decompiled"].as_array().unwrap() {
-            assert_eq!(row["complete_text"], true, "{answer}");
-            assert!(row.get("next_call").is_none());
+        let rows = answer["decompiled"].as_array().unwrap();
+        assert_eq!(rows[0]["complete_text"], true, "{answer}");
+        assert_eq!(rows[1]["complete_text"], false, "{answer}");
+        assert_eq!(rows[1]["status"], "partial");
+        assert!(!rows[1]["partial_reasons"].as_array().unwrap().is_empty());
+        for row in rows {
+            assert!(row.get("next_call").is_none(), "{answer}");
         }
     }
 
@@ -10242,5 +10318,49 @@ impl Session<'_> {
     /// `Err` holds the `preparing` or `unsupported` answer to return.
     pub fn function_index(&self) -> Result<std::result::Result<Arc<FunctionIndex>, Value>> {
         self.functions(0, 1)
+    }
+}
+
+#[cfg(test)]
+mod p0_guard_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_body_is_not_a_complete_lift() {
+        let reason = empty_body_partial_reason("complete", true, true, 12).expect("downgraded");
+        assert!(reason.contains("12 instructions"));
+        assert!(empty_body_partial_reason("complete", true, false, 12).is_none());
+        assert!(empty_body_partial_reason("partial", true, true, 12).is_none());
+        assert!(empty_body_partial_reason("complete", false, true, 12).is_none());
+        assert!(empty_body_partial_reason("complete", true, true, 2).is_some());
+        assert!(empty_body_partial_reason("complete", true, true, 1).is_none());
+    }
+
+    fn listing(
+        name: Option<&str>,
+        name_contains: Option<&str>,
+        ignore_case: bool,
+    ) -> FunctionListing {
+        FunctionListing {
+            offset: 0,
+            limit: 10,
+            named_only: false,
+            from: None,
+            name: name.map(str::to_owned),
+            name_contains: name_contains.map(str::to_owned),
+            ignore_case,
+        }
+    }
+
+    #[test]
+    fn name_filters_match_exact_or_substring() {
+        assert!(name_matches(&listing(Some("_main"), None, false), "_main"));
+        assert!(!name_matches(&listing(Some("_main"), None, false), "main"));
+        assert!(name_matches(
+            &listing(None, Some("Main"), true),
+            "do_main_loop"
+        ));
+        assert!(!name_matches(&listing(None, Some("Main"), true), "other"));
+        assert!(name_matches(&listing(None, None, false), "anything"));
     }
 }

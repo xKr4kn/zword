@@ -328,7 +328,7 @@ impl StringFilterInput {
         match strings::build(&self.store, &self.binary_id)? {
             strings::StringBuild::Built(index) => Ok(Some(index.index_id)),
             unsupported => {
-                println!("{}", serde_json::to_string(&unsupported)?);
+                emit_json(&unsupported)?;
                 Ok(None)
             }
         }
@@ -532,7 +532,7 @@ impl OneCallTarget {
             }
         }
         if print(&result) {
-            println!("{result}");
+            emit_json(&result)?;
         }
         Ok(())
     }
@@ -1759,6 +1759,18 @@ enum Command {
         #[command(flatten)]
         page: PageArguments,
     },
+    /// Remove the least recently used binary objects until the store fits a byte cap.
+    StoreGc {
+        /// Store root; the binary objects live under `objects/`.
+        #[arg(long, default_value = ".zword")]
+        store: PathBuf,
+        /// Keep the objects at or below this many bytes.
+        #[arg(long, default_value_t = 4 * 1024 * 1024 * 1024)]
+        max_bytes: u64,
+        /// Report what would be removed without removing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Find strings and the functions that reference them. One call from a path.
     FindString {
         #[command(flatten)]
@@ -1766,7 +1778,11 @@ enum Command {
         #[command(flatten)]
         detail: DetailArgument,
         /// Text the string must contain.
-        text: String,
+        #[arg(value_name = "TEXT")]
+        text: Option<String>,
+        /// Text the string must contain (same as the positional).
+        #[arg(long = "query", alias = "pattern", value_name = "TEXT")]
+        query: Option<String>,
         #[arg(long)]
         ignore_case: bool,
         /// Keep only strings equal to the text.
@@ -2322,6 +2338,18 @@ fn parse_focused_args<T: Args>(args: impl Iterator<Item = std::ffi::OsString>) -
     T::from_arg_matches_mut(&mut matches).ok()
 }
 
+/// Print one JSON document with the CLI schema version on top-level objects.
+fn emit_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    let mut value = serde_json::to_value(value)?;
+    if let Some(object) = value.as_object_mut() {
+        if !object.contains_key("schema_version") {
+            object.insert("schema_version".to_owned(), serde_json::json!(1));
+        }
+    }
+    println!("{value}");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     let (command, store) = parse_command(&args);
@@ -2357,6 +2385,7 @@ fn main() {
         println!(
             "{}",
             serde_json::json!({
+                "schema_version": 1,
                 "status": status,
                 "message": format!("{error:#}"),
             })
@@ -2600,7 +2629,7 @@ fn run(command: Command) -> Result<()> {
             if let Some(pdb) = pdb {
                 result["pdb"] = pdb;
             }
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DyldImage(input) => {
             let (path, companions) = input.resolve()?;
@@ -2611,7 +2640,7 @@ fn run(command: Command) -> Result<()> {
             if !input.subcache_ids.is_empty() {
                 result["companion_binary_ids"] = serde_json::json!(input.subcache_ids);
             }
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DyldCache {
             cache,
@@ -2621,7 +2650,7 @@ fn run(command: Command) -> Result<()> {
             max_input_bytes,
         } => {
             let result = zword::dyld_cli::run(&store, &cache, action, &query, max_input_bytes)?;
-            println!("{result}");
+            emit_json(&result)?;
         }
         Command::DyldSelect(input) => {
             let (path, companions) = input.resolve()?;
@@ -2640,7 +2669,7 @@ fn run(command: Command) -> Result<()> {
                 "dyld_view": view,
                 "warnings": warnings,
             });
-            println!("{result}");
+            emit_json(&result)?;
         }
         Command::MachoSliceSelect {
             binary_id,
@@ -2650,18 +2679,15 @@ fn run(command: Command) -> Result<()> {
             let parent = store::open_snapshot(&store, &binary_id)?;
             let (snapshot, selected) =
                 macho_slice_view::select(&store, &parent, &binary_id, index)?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "status": "complete",
-                    "kind": artifact::ArtifactKind::MachOSliceView,
-                    "binary_id": snapshot.binary_id,
-                    "size": snapshot.size,
-                    "macho_slice_view": selected.view,
-                    "slice": selected.slice,
-                    "image": selected.image,
-                })
-            );
+            emit_json(&serde_json::json!({
+                "status": "complete",
+                "kind": artifact::ArtifactKind::MachOSliceView,
+                "binary_id": snapshot.binary_id,
+                "size": snapshot.size,
+                "macho_slice_view": selected.view,
+                "slice": selected.slice,
+                "image": selected.image,
+            }))?;
         }
         Command::MachoSliceBytes {
             binary_id,
@@ -2676,7 +2702,7 @@ fn run(command: Command) -> Result<()> {
                 anyhow::bail!("binary ID does not identify a Mach-O slice view");
             };
             let page = macho_slice_view::read_bytes(&parent, index, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::FilesetImage {
             binary_id,
@@ -2685,7 +2711,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let report = macho_fileset::inspect_image(&path, ordinal)?;
-            println!("{}", serde_json::to_string(&report)?);
+            emit_json(&report)?;
         }
         Command::FilesetSelect {
             binary_id,
@@ -2701,7 +2727,7 @@ fn run(command: Command) -> Result<()> {
                 "size": snapshot.size,
                 "fileset_view": view,
             });
-            println!("{result}");
+            emit_json(&result)?;
         }
         Command::FilesetBytes {
             binary_id,
@@ -2714,7 +2740,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let page =
                 macho_fileset::read_image_bytes(&path, ordinal, segment_index, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::PeImports {
             binary_id,
@@ -2724,7 +2750,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let page = pe_metadata::read_imports(&path, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::PeDelayImports {
             binary_id,
@@ -2734,7 +2760,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let page = pe_metadata::delay_imports(&path, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::PeExports {
             binary_id,
@@ -2744,7 +2770,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let page = pe_metadata::read_exports(&path, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::Resources {
             path,
@@ -2799,7 +2825,7 @@ fn run(command: Command) -> Result<()> {
             if request.hex_window.is_some() {
                 request.decode = true;
             }
-            println!("{}", serde_json::to_string(&report::report(&request)?)?);
+            emit_json(&report::report(&request)?)?;
         }
         Command::CilInstructions {
             binary_id,
@@ -2811,7 +2837,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let report =
                 artifact::read_cil_instructions(&path, u32::try_from(token)?, offset, limit)?;
-            println!("{}", serde_json::to_string(&report)?);
+            emit_json(&report)?;
         }
         Command::CilControlFlow {
             binary_id,
@@ -2823,7 +2849,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let report =
                 artifact::read_cil_control_flow(&path, u32::try_from(token)?, offset, limit)?;
-            println!("{}", serde_json::to_string(&report)?);
+            emit_json(&report)?;
         }
         Command::CilPersist {
             binary_id,
@@ -2833,7 +2859,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let artifact =
                 cil_store::build_with_snapshot(&store, &binary_id, u32::try_from(token)?, &path)?;
-            println!("{}", serde_json::to_string(&artifact)?);
+            emit_json(&artifact)?;
         }
         Command::CilRead {
             binary_id,
@@ -2851,7 +2877,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::CilDecompile(CilMethodInput {
             binary_id,
@@ -2862,7 +2888,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let artifact =
                 cil_pseudocode_store::build_with_snapshot(&store, &binary_id, token, &path)?;
-            println!("{}", serde_json::to_string(&artifact)?);
+            emit_json(&artifact)?;
         }
         Command::CilReadDecompilation(CilDecompilationPageInput {
             method:
@@ -2883,12 +2909,12 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::CilSweepPrepare(BytecodeSweepPrepareInput { binary_id, store }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let progress = cil_sweep::prepare_with_snapshot(&store, &binary_id, &path)?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::CilSweepRun(input) => {
             let BytecodeSweepInput {
@@ -2899,14 +2925,14 @@ fn run(command: Command) -> Result<()> {
                 .run_with_snapshot(input.max_methods, || {
                     store::open_snapshot(&store, &binary_id)
                 })?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::CilSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
             sweep_id,
         }) => {
             let progress = cil_sweep::Runner::open(&store, &binary_id, &sweep_id)?.progress()?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::CilSweepPage(input) => {
             let BytecodeSweepInput {
@@ -2915,7 +2941,7 @@ fn run(command: Command) -> Result<()> {
             } = input.sweep;
             let page =
                 cil_sweep::read_page(&store, &binary_id, &sweep_id, input.offset, input.limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::DexClassMethods {
             binary_id,
@@ -2927,7 +2953,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let dex = artifact::open_dex_bytes(&path)?;
             let result = dex::class_methods(&dex, class_index, offset, limit);
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DexMethodCode {
             binary_id,
@@ -2940,7 +2966,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let dex = artifact::open_dex_bytes(&path)?;
             let result = dex::method_code(&dex, class_index, method_index, offset, limit);
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DexMethodInstructions {
             binary_id,
@@ -2953,7 +2979,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let dex = artifact::open_dex_bytes(&path)?;
             let result = dex::method_instructions(&dex, class_index, method_index, offset, limit);
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DexPersist {
             binary_id,
@@ -2969,7 +2995,7 @@ fn run(command: Command) -> Result<()> {
                 method_index,
                 &path,
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DexRead {
             binary_id,
@@ -2989,7 +3015,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DexDecompile(DexMethodInput {
             binary_id,
@@ -3005,7 +3031,7 @@ fn run(command: Command) -> Result<()> {
                 method_index,
                 &path,
             )?;
-            println!("{}", serde_json::to_string(&artifact)?);
+            emit_json(&artifact)?;
         }
         Command::DexReadDecompilation(DexDecompilationPageInput {
             method:
@@ -3028,7 +3054,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::AndroidJniBinding {
             binary_id,
@@ -3046,11 +3072,11 @@ fn run(command: Command) -> Result<()> {
                 class_index,
                 method_index,
             )?;
-            println!("{}", serde_json::to_string(&binding)?);
+            emit_json(&binding)?;
         }
         Command::ReadAndroidJniBinding { binding_id, store } => {
             let binding = store::read_android_jni_binding(&store, &binding_id)?;
-            println!("{}", serde_json::to_string(&binding)?);
+            emit_json(&binding)?;
         }
         Command::AndroidJniRender {
             binding_id,
@@ -3059,13 +3085,13 @@ fn run(command: Command) -> Result<()> {
         } => {
             let rendering =
                 zword::android_jni_render::render(&store, &binding_id, &native_artifact_id)?;
-            println!("{}", serde_json::to_string(&rendering)?);
+            emit_json(&rendering)?;
         }
         Command::DexSweepPrepare(BytecodeSweepPrepareInput { binary_id, store }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let cache = dex_pseudocode_store::DexInputCache::default();
             let progress = dex_sweep::prepare_with_snapshot(&cache, &store, &binary_id, &path)?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::DexSweepRun(input) => {
             let DexSweepRunInput {
@@ -3099,7 +3125,7 @@ fn run(command: Command) -> Result<()> {
                 })?;
                 output.flush()?;
             } else {
-                println!("{}", serde_json::to_string(&progress)?);
+                emit_json(&progress)?;
             }
         }
         Command::DexSweepProgress(BytecodeSweepInput {
@@ -3107,7 +3133,7 @@ fn run(command: Command) -> Result<()> {
             sweep_id,
         }) => {
             let progress = dex_sweep::Runner::open(&store, &binary_id, &sweep_id)?.progress()?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::DexSweepPage(input) => {
             let BytecodeSweepInput {
@@ -3116,7 +3142,7 @@ fn run(command: Command) -> Result<()> {
             } = input.sweep;
             let page = dex_sweep::Runner::open(&store, &binary_id, &sweep_id)?
                 .read_page(input.offset, input.limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::JvmMethod {
             binary_id,
@@ -3127,7 +3153,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let result = artifact::read_jvm_method(&path, method_index, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::JvmDecompile(JvmPseudocodeInput {
             binary_id,
@@ -3136,7 +3162,7 @@ fn run(command: Command) -> Result<()> {
         }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let artifact = jvm_store::build_with_snapshot(&store, &binary_id, method_index, &path)?;
-            println!("{}", serde_json::to_string(&artifact)?);
+            emit_json(&artifact)?;
         }
         Command::JvmReadDecompilation(JvmPseudocodePageInput {
             method:
@@ -3157,13 +3183,13 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::JvmSweepPrepare(BytecodeSweepPrepareInput { binary_id, store }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let cache = jvm_store::JvmInputCache::default();
             let progress = jvm_sweep::prepare_with_snapshot(&cache, &store, &binary_id, &path)?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::JvmSweepRun(MethodSweepRunInput { sweep, max_methods }) => {
             let BytecodeSweepInput {
@@ -3174,14 +3200,14 @@ fn run(command: Command) -> Result<()> {
             let runner = jvm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
             let progress =
                 runner.run(&cache, max_methods, |id| store::open_snapshot(&store, id))?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::JvmSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
             sweep_id,
         }) => {
             let progress = jvm_sweep::Runner::open(&store, &binary_id, &sweep_id)?.progress()?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::JvmSweepPage(BytecodeSweepPageInput {
             sweep,
@@ -3194,7 +3220,7 @@ fn run(command: Command) -> Result<()> {
             } = sweep;
             let page =
                 jvm_sweep::Runner::open(&store, &binary_id, &sweep_id)?.read_page(offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::JvmSweepClasses(BytecodeSweepPageInput {
             sweep,
@@ -3206,10 +3232,7 @@ fn run(command: Command) -> Result<()> {
                 sweep_id,
             } = sweep;
             let runner = jvm_sweep::Runner::open(&store, &binary_id, &sweep_id)?;
-            println!(
-                "{}",
-                serde_json::to_string(&runner.read_classes(offset, limit)?)?
-            );
+            emit_json(&runner.read_classes(offset, limit)?)?;
         }
         Command::WasmFunction {
             binary_id,
@@ -3220,7 +3243,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let result = wasm::function(&path, index, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::WasmPersist {
             binary_id,
@@ -3229,7 +3252,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let result = wasm_store::build_with_snapshot(&store, &binary_id, index, &path)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::WasmRead {
             binary_id,
@@ -3240,7 +3263,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = wasm_store::page(&store, &binary_id, index, &artifact_id, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::WasmDecompile(WasmPseudocodeInput {
             binary_id,
@@ -3250,7 +3273,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let result =
                 wasm_store::build_pseudocode_with_snapshot(&store, &binary_id, index, &path)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::WasmReadDecompilation(input) => {
             let WasmPseudocodeInput {
@@ -3266,12 +3289,12 @@ fn run(command: Command) -> Result<()> {
                 input.offset,
                 input.limit,
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::WasmSweepPrepare(BytecodeSweepPrepareInput { binary_id, store }) => {
             let path = store::open_snapshot(&store, &binary_id)?;
             let progress = wasm_sweep::prepare_with_snapshot(&store, &binary_id, &path)?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::WasmSweepRun(input) => {
             let BytecodeSweepInput {
@@ -3282,14 +3305,14 @@ fn run(command: Command) -> Result<()> {
                 .run_with_snapshot(input.max_functions, || {
                     store::open_snapshot(&store, &binary_id)
                 })?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::WasmSweepProgress(BytecodeSweepInput {
             binary: BytecodeSweepPrepareInput { binary_id, store },
             sweep_id,
         }) => {
             let progress = wasm_sweep::Runner::open(&store, &binary_id, &sweep_id)?.progress()?;
-            println!("{}", serde_json::to_string(&progress)?);
+            emit_json(&progress)?;
         }
         Command::WasmSweepPage(input) => {
             let BytecodeSweepInput {
@@ -3298,11 +3321,11 @@ fn run(command: Command) -> Result<()> {
             } = input.sweep;
             let page =
                 wasm_sweep::read_page(&store, &binary_id, &sweep_id, input.offset, input.limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::SourceImport { path, store } => {
             let result = source_index::import_directory(&store, &path)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SourceInventory {
             snapshot_id,
@@ -3311,7 +3334,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = source_index::inventory(&store, &snapshot_id, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SourceSearch {
             snapshot_id,
@@ -3321,7 +3344,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = source_index::search(&store, &snapshot_id, &query, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SourceRead {
             snapshot_id,
@@ -3331,7 +3354,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = source_index::read_file(&store, &snapshot_id, &path, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SourceBuildSymbols(SourceBuildSymbolsInput {
             snapshot_id,
@@ -3339,7 +3362,7 @@ fn run(command: Command) -> Result<()> {
             edition,
         }) => {
             let index = source_symbols::build(&store, &snapshot_id, edition)?;
-            println!("{}", serde_json::to_string(&index)?);
+            emit_json(&index)?;
         }
         Command::SourceSymbols(SourceSymbolsInput {
             snapshot_id,
@@ -3352,7 +3375,7 @@ fn run(command: Command) -> Result<()> {
         }) => {
             let page =
                 source_symbols::page(&store, &snapshot_id, &index_id, &name, role, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::IpswInventory {
             path,
@@ -3360,7 +3383,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = ipsw::inventory(&path, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::Img4Inspect {
             path,
@@ -3368,7 +3391,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = img4::inspect(&path, byte_offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::Materialize {
             archive,
@@ -3377,7 +3400,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_entry(&archive, index, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::MaterializeSlice {
             path,
@@ -3386,7 +3409,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_macho_slice(&path, index, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::MaterializeImg4Payload {
             path,
@@ -3394,7 +3417,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_img4_payload(&path, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::DecodeImg4Payload {
             path,
@@ -3402,13 +3425,10 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::decode_img4_payload(&path, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::InspectXaAudio { path } => {
-            println!(
-                "{}",
-                serde_json::to_string(&artifact::inspect_xa_audio(&path)?)?
-            );
+            emit_json(&artifact::inspect_xa_audio(&path)?)?;
         }
         Command::ScanPsTim {
             path,
@@ -3417,7 +3437,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let page = artifact::scan_ps_tim(&path, offset, scan_bytes, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::DecodePsTim {
             path,
@@ -3428,7 +3448,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let png =
                 artifact::decode_ps_tim(&path, offset, palette_index, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&png)?);
+            emit_json(&png)?;
         }
         Command::ScanPsVag {
             path,
@@ -3437,7 +3457,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let page = artifact::scan_ps_vag(&path, offset, scan_bytes, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::DecodePsVag {
             path,
@@ -3446,7 +3466,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let wav = artifact::decode_ps_vag(&path, offset, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&wav)?);
+            emit_json(&wav)?;
         }
         Command::DecodeXaAudio {
             path,
@@ -3457,12 +3477,12 @@ fn run(command: Command) -> Result<()> {
         } => {
             let result =
                 artifact::decode_xa_audio(&path, file_number, channel, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::ChildOrigin { origin_id, store } => {
             let mut origin = store::read_child_origin(&store, &origin_id)?;
             origin["origin_id"] = serde_json::json!(origin_id.to_ascii_lowercase());
-            println!("{}", serde_json::to_string(&origin)?);
+            emit_json(&origin)?;
         }
         Command::MaterializeDmgVolume {
             path,
@@ -3471,7 +3491,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_dmg_volume(&path, index, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::HfsCatalog {
             path,
@@ -3479,7 +3499,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let page = artifact::inspect_hfs_catalog(&path, cursor, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::ApfsDirectory {
             path,
@@ -3495,7 +3515,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::ApfsFileExtents {
             path,
@@ -3511,7 +3531,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::MaterializeApfsFile {
             path,
@@ -3524,7 +3544,7 @@ fn run(command: Command) -> Result<()> {
                 artifact::materialize_apfs_file(&path, volume_oid, inode, &output_dir, max_bytes)?;
             let mut result = serde_json::to_value(file)?;
             result["child"] = serde_json::to_value(child)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::Apple {
             path,
@@ -3564,7 +3584,7 @@ fn run(command: Command) -> Result<()> {
             let (mut result, child) =
                 zword::cryptex_agent::run(&path, &request, Some(&output_dir))?;
             result["child"] = zword::cryptex_agent::child_json(&child);
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::MaterializeHfsFile {
             path,
@@ -3573,7 +3593,7 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
         } => {
             let result = artifact::materialize_hfs_file(&path, locator, &output_dir, max_bytes)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::Import {
             path,
@@ -3582,7 +3602,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let snapshot =
                 store::snapshot_input_reusing_verified(&path, &store_path, max_input_bytes)?;
-            println!("{}", serde_json::to_string(&snapshot)?);
+            emit_json(&snapshot)?;
         }
         Command::Analyze {
             path,
@@ -3604,7 +3624,7 @@ fn run(command: Command) -> Result<()> {
                     max_blocks,
                 },
             )?;
-            println!("{}", serde_json::to_string(&saved)?);
+            emit_json(&saved)?;
         }
         Command::AnalyzeId {
             binary_id,
@@ -3618,12 +3638,12 @@ fn run(command: Command) -> Result<()> {
                 max_blocks,
             };
             if let Some(saved) = store::cached_function(&store_path, &binary_id, address, limits)? {
-                println!("{}", serde_json::to_string(&saved)?);
+                emit_json(&saved)?;
                 return Ok(());
             }
             let snapshot_path = store::open_snapshot(&store_path, &binary_id)?;
             let saved = analyze_saved(&snapshot_path, &store_path, &binary_id, address, limits)?;
-            println!("{}", serde_json::to_string(&saved)?);
+            emit_json(&saved)?;
         }
         Command::DecompileId {
             binary_id,
@@ -3640,7 +3660,7 @@ fn run(command: Command) -> Result<()> {
                     graph_id,
                 )?
             {
-                println!("{}", serde_json::to_string(&saved)?);
+                emit_json(&saved)?;
                 return Ok(());
             }
             let (graph, graph_id) = store::load_function_graph(
@@ -3654,7 +3674,7 @@ fn run(command: Command) -> Result<()> {
             let callees = decompile::callees::for_binary(&store_path, &binary_id, None);
             let output = decompile::pipeline::run_owned_with(graph, &context, callees.as_ref());
             let saved = decomp_store::save_output(&store_path, &binary_id, &graph_id, &output)?;
-            println!("{}", serde_json::to_string(&saved)?);
+            emit_json(&saved)?;
         }
         Command::ReadDecompilation {
             binary_id,
@@ -3672,7 +3692,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::ReadDecompilationDiagnostics {
             binary_id,
@@ -3690,7 +3710,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::ReadSemanticDocument {
             binary_id,
@@ -3710,7 +3730,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::Read {
             store: store_path,
@@ -3728,7 +3748,7 @@ fn run(command: Command) -> Result<()> {
                 limit,
                 artifact_id.as_deref(),
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepPrepare {
             binary_id,
@@ -3747,7 +3767,7 @@ fn run(command: Command) -> Result<()> {
                     max_scan_bytes,
                 },
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepRun {
             binary_id,
@@ -3768,7 +3788,7 @@ fn run(command: Command) -> Result<()> {
                 time_budget,
                 candidate_deadline_ms,
             )?;
-            println!("{}", serde_json::to_string(&report)?);
+            emit_json(&report)?;
         }
         Command::SweepRun {
             binary_id,
@@ -3780,7 +3800,7 @@ fn run(command: Command) -> Result<()> {
             let binary_id = sweep_binary_id(&store_path, &binary_id)?;
             let result =
                 sweep::run_sweep_slice(&store_path, &binary_id, &sweep_id, max_candidates)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepExport(SweepExportArgs {
             binary_id,
@@ -3812,7 +3832,7 @@ fn run(command: Command) -> Result<()> {
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
-                );
+                )?;
                 return Ok(());
             }
             if let Some(receipt) =
@@ -3825,7 +3845,7 @@ fn run(command: Command) -> Result<()> {
                     receipt.prepare_us / 1_000,
                     receipt.sweep_us / 1_000,
                     (receipt.assemble_us + receipt.publish_us) / 1_000,
-                );
+                )?;
                 return Ok(());
             }
             let target = sweep_target(&store, &binary_id)?;
@@ -3875,7 +3895,7 @@ fn run(command: Command) -> Result<()> {
                 prepare_ms,
                 sweep_ms,
                 stage.elapsed().as_millis(),
-            );
+            )?;
         }
         Command::SweepProgress {
             binary_id,
@@ -3883,7 +3903,7 @@ fn run(command: Command) -> Result<()> {
             store: store_path,
         } => {
             let result = sweep::sweep_progress(&store_path, &binary_id, &sweep_id)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepPage {
             binary_id,
@@ -3893,7 +3913,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let result = sweep::read_sweep_page(&store_path, &binary_id, &sweep_id, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepIntegrity {
             binary_id,
@@ -3911,7 +3931,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepRanges {
             binary_id,
@@ -3922,7 +3942,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let result =
                 sweep::read_sweep_ranges(&store_path, &binary_id, &sweep_id, offset, limit)?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::SweepInlineData {
             binary_id,
@@ -3935,7 +3955,7 @@ fn run(command: Command) -> Result<()> {
                 sweep::read_sweep_inline_data(&store_path, &binary_id, &sweep_id, offset, limit)?;
             let mut value = serde_json::to_value(page)?;
             zword::mcp_json::encode_addresses(&mut value);
-            println!("{}", value);
+            emit_json(&value)?;
         }
         Command::XrefBuild {
             binary_id,
@@ -3945,7 +3965,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let index =
                 references::build_with_options(&store, &binary_id, &sweep_id, include_data)?;
-            println!("{}", serde_json::to_string(&index)?);
+            emit_json(&index)?;
         }
         Command::XrefTo {
             binary_id,
@@ -3956,7 +3976,7 @@ fn run(command: Command) -> Result<()> {
             limit,
         } => {
             let page = references::page(&store, &binary_id, &index_id, target, offset, limit)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::XrefFrom {
             binary_id,
@@ -3974,7 +3994,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::ReadNativeBytes {
             binary_id,
@@ -3986,7 +4006,7 @@ fn run(command: Command) -> Result<()> {
             let path = store::open_snapshot(&store, &binary_id)?;
             let source = native_view::ImageSource::resolve_in_store(&store, &path)?;
             let page = source.mapped_bytes(&binary_id, address, length, allow_short)?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::InstructionsAt {
             binary_id,
@@ -4003,12 +4023,12 @@ fn run(command: Command) -> Result<()> {
                 &image, address, count,
             )?)?;
             reply["binary_id"] = serde_json::json!(binary_id);
-            println!("{reply}");
+            emit_json(&reply)?;
         }
         Command::StringsBuild { binary_id, store } => {
             let binary_id = navigation_id(&store, &binary_id)?;
             let index = strings::build(&store, &binary_id)?;
-            println!("{}", serde_json::to_string(&index)?);
+            emit_json(&index)?;
         }
         Command::Strings { mut filter, limit } => {
             filter.binary_id = navigation_id(&filter.store, &filter.binary_id)?;
@@ -4023,7 +4043,7 @@ fn run(command: Command) -> Result<()> {
                 filter.offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::StringsXrefs {
             mut filter,
@@ -4045,7 +4065,7 @@ fn run(command: Command) -> Result<()> {
                 limit,
                 max_references,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::Functions {
             binary_id,
@@ -4067,14 +4087,11 @@ fn run(command: Command) -> Result<()> {
                 None => match catalog::best_native_sweep(&store, &binary_id)? {
                     Some(sweep_id) => sweep_id,
                     None => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "sweep_not_prepared",
-                                "binary_id": binary_id,
-                                "message": "No native sweep exists for this binary. Run sweep-prepare, then sweep-run until pending is 0.",
-                            })
-                        );
+                        emit_json(&serde_json::json!({
+                            "status": "sweep_not_prepared",
+                            "binary_id": binary_id,
+                            "message": "No native sweep exists for this binary. Run sweep-prepare, then sweep-run until pending is 0.",
+                        }))?;
                         return Ok(());
                     }
                 },
@@ -4095,7 +4112,7 @@ fn run(command: Command) -> Result<()> {
                 limit,
                 probe_limit,
             )?;
-            println!("{}", serde_json::to_string(&found)?);
+            emit_json(&found)?;
         }
         Command::Symbols {
             binary_id,
@@ -4118,7 +4135,7 @@ fn run(command: Command) -> Result<()> {
                 offset,
                 limit,
             )?;
-            println!("{}", serde_json::to_string(&page)?);
+            emit_json(&page)?;
         }
         Command::Catalog {
             binary_id,
@@ -4127,7 +4144,7 @@ fn run(command: Command) -> Result<()> {
             store,
         } => {
             let listing = catalog::list(&store, binary_id.as_deref(), offset, limit)?;
-            println!("{}", serde_json::to_string(&listing)?);
+            emit_json(&listing)?;
         }
         Command::DecompileAt {
             binary_id,
@@ -4139,7 +4156,7 @@ fn run(command: Command) -> Result<()> {
             let result = lookup::decompile_at(&store, &binary_id, address, limit, || {
                 lookup::open_image_in_store(&store, &binary_id)
             })?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::PreviewNativeFunctions {
             path,
@@ -4165,7 +4182,7 @@ fn run(command: Command) -> Result<()> {
                 },
                 fileset_ordinal,
             )?;
-            println!("{}", serde_json::to_string(&previews)?);
+            emit_json(&previews)?;
         }
         Command::PreviewFunctionInventory {
             path,
@@ -4184,9 +4201,12 @@ fn run(command: Command) -> Result<()> {
                     limit: page.limit,
                     from,
                     named_only,
+                    name: None,
+                    name_contains: None,
+                    ignore_case: false,
                 },
             )?;
-            println!("{}", serde_json::to_string(&result)?);
+            emit_json(&result)?;
         }
         Command::FindFunction {
             target,
@@ -4317,23 +4337,37 @@ fn run(command: Command) -> Result<()> {
                 })
             })?
         }
+        Command::StoreGc {
+            store,
+            max_bytes,
+            dry_run,
+        } => {
+            let report = zword::store::gc_objects(&store, max_bytes, dry_run)?;
+            emit_json(&report)?;
+        }
         Command::FindString {
             target,
             detail,
             text,
+            query,
             ignore_case,
             exact,
             offset,
             limit,
             max_references,
-        } => target.run_shaped(onecall::Tool::FindString, &detail, |session| {
-            let search = onecall::StringSearch {
-                text,
-                ignore_case,
-                exact,
-            };
-            onecall::find_string(session, &search, offset, limit, max_references)
-        })?,
+        } => {
+            let text = text.or(query).ok_or_else(|| {
+                anyhow::anyhow!("find-string needs a text: pass it positionally or with --query")
+            })?;
+            target.run_shaped(onecall::Tool::FindString, &detail, |session| {
+                let search = onecall::StringSearch {
+                    text,
+                    ignore_case,
+                    exact,
+                };
+                onecall::find_string(session, &search, offset, limit, max_references)
+            })?
+        }
         Command::Prepare {
             mut target,
             no_strings,
@@ -4362,7 +4396,7 @@ fn run(command: Command) -> Result<()> {
                 limit: Some(limit),
             };
             let result = zword::kernel_query::query(&store, &path, view, &options)?;
-            println!("{result}");
+            emit_json(&result)?;
         }
         Command::KernelSweep {
             path,
@@ -4392,7 +4426,7 @@ fn run(command: Command) -> Result<()> {
                     serde_json::json!({"event": "kext_sweep", "kext": row})
                 );
             })?;
-            println!("{result}");
+            emit_json(&result)?;
         }
         Command::ValueOrigin {
             target,
@@ -4511,9 +4545,8 @@ fn run(command: Command) -> Result<()> {
                         .map_err(|error| anyhow::anyhow!("read {path}: {error}"))?,
                     None => edits,
                 };
-                let rows: Vec<zword::user_functions::UserFunction> =
-                    serde_json::from_str(&text)
-                        .map_err(|error| anyhow::anyhow!("parse --edits JSON: {error}"))?;
+                let rows: Vec<zword::user_functions::UserFunction> = serde_json::from_str(&text)
+                    .map_err(|error| anyhow::anyhow!("parse --edits JSON: {error}"))?;
                 rows.into_iter()
                     .filter_map(|row| {
                         parse_address(&row.address)
@@ -4609,7 +4642,7 @@ fn run(command: Command) -> Result<()> {
                 "x86_64" | "aarch64" | "arm64" | "amd64"
             ) {
                 let value = zword::patch::cli::assemble_arch(&target.target, &args)?;
-                println!("{}", serde_json::to_string(&value)?);
+                emit_json(&value)?;
             } else {
                 target.run(|session| zword::patch::cli::assemble(session, &args))?
             }
@@ -4657,10 +4690,7 @@ fn run(command: Command) -> Result<()> {
             })?
         }
         Command::LibsigBuild(args) => {
-            println!(
-                "{}",
-                serde_json::to_string(&zword::libsig::cli::build(&args)?)?
-            );
+            emit_json(&zword::libsig::cli::build(&args)?)?;
         }
         Command::LibsigApply { target, args } => {
             target.run(|session| zword::libsig::cli::apply(session, &args))?
@@ -4780,7 +4810,7 @@ impl DiffArgs {
         if old.path.is_some() || new.path.is_some() {
             result["input"] = serde_json::json!({ "old": old, "new": new });
         }
-        println!("{result}");
+        emit_json(&result)?;
         Ok(())
     }
 }
@@ -4981,7 +5011,7 @@ fn replay_finalized_export(
         prepare_ms,
         0,
         exporting.elapsed().as_millis(),
-    );
+    )?;
     Ok(())
 }
 
@@ -4992,22 +5022,20 @@ fn print_sweep_export(
     prepare_ms: u128,
     sweep_ms: u128,
     export_ms: u128,
-) {
-    println!(
-        "{}",
-        serde_json::json!({
-            "binary_id": prepared.binary_id,
-            "sweep_id": prepared.sweep_id,
-            "candidate_count": prepared.candidate_count,
-            "prepared_pending": prepared.pending,
-            "prepare": prepared,
-            "sweep": report,
-            "exported": exported,
-            "prepare_ms": prepare_ms,
-            "sweep_ms": sweep_ms,
-            "export_ms": export_ms,
-        })
-    );
+) -> Result<()> {
+    emit_json(&serde_json::json!({
+        "binary_id": prepared.binary_id,
+        "sweep_id": prepared.sweep_id,
+        "candidate_count": prepared.candidate_count,
+        "prepared_pending": prepared.pending,
+        "prepare": prepared,
+        "sweep": report,
+        "exported": exported,
+        "prepare_ms": prepare_ms,
+        "sweep_ms": sweep_ms,
+        "export_ms": export_ms,
+    }))?;
+    Ok(())
 }
 
 /// Run a prepared native sweep to completion in this process. Progress goes
@@ -5272,6 +5300,62 @@ mod dex_sweep_cli_tests {
                 assert!(parse(&["--workers", "4"]).is_err());
                 assert!(parse(&["--result-pages"]).is_err());
                 assert!(parse(&["--all", "--max-methods", "4"]).is_err());
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+}
+
+#[cfg(test)]
+mod p0_cli_tests {
+    use super::*;
+
+    #[test]
+    fn find_string_accepts_query_and_pattern_aliases() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                for flag in ["--query", "--pattern"] {
+                    let cli =
+                        Cli::try_parse_from(["zword", "find-string", "/bin/ls", flag, "needle"])
+                            .expect("alias parses");
+                    let Command::FindString { text, query, .. } = cli.command else {
+                        panic!("expected find-string");
+                    };
+                    assert!(text.is_none());
+                    assert_eq!(query.as_deref(), Some("needle"));
+                }
+                let cli = Cli::try_parse_from(["zword", "find-string", "/bin/ls", "needle"])
+                    .expect("positional parses");
+                let Command::FindString { text, query, .. } = cli.command else {
+                    panic!("expected find-string");
+                };
+                assert_eq!(text.as_deref(), Some("needle"));
+                assert!(query.is_none());
+            })
+            .expect("spawn")
+            .join()
+            .expect("parse");
+    }
+
+    #[test]
+    fn store_gc_has_a_bounded_default() {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let cli = Cli::try_parse_from(["zword", "store-gc"]).expect("store-gc parses");
+                let Command::StoreGc {
+                    store,
+                    max_bytes,
+                    dry_run,
+                } = cli.command
+                else {
+                    panic!("expected store-gc");
+                };
+                assert_eq!(store, std::path::PathBuf::from(".zword"));
+                assert_eq!(max_bytes, 4 * 1024 * 1024 * 1024);
+                assert!(!dry_run);
             })
             .expect("spawn")
             .join()

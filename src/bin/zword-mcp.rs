@@ -3928,6 +3928,13 @@ struct ListFunctionsRequest {
     named_only: bool,
     #[doc = " Hexadecimal address: start at the first function at or above it."]
     from: Option<String>,
+    #[doc = " Keep only functions whose name equals this one."]
+    name: Option<String>,
+    #[doc = " Keep only functions whose name contains this text."]
+    name_contains: Option<String>,
+    #[doc = " Match name and name_contains without regard to ASCII case."]
+    #[serde(default)]
+    ignore_case: bool,
     #[doc = " JSON reply bytes. Defaults to 16384. Continue at next_offset."]
     #[schemars(range(min = 1024, max = 1572864))]
     max_reply_bytes: Option<usize>,
@@ -5383,6 +5390,9 @@ impl Zword {
             limit: request.limit.unwrap_or(64),
             named_only: request.named_only,
             from,
+            name: None,
+            name_contains: None,
+            ignore_case: false,
         };
         self.run(Lane::Heavy, None, None, move |state, _| {
             let (_, pinned) = state.pin_import_file(
@@ -10514,7 +10524,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List a binary's functions in address order in ONE call, from a file path or a binary_id, without a sweep. Each row has address, end, size, extent, confidence, evidence and name when one is known. source is discovery_only: rows come from function discovery and the symbol, export, unwind and runtime tables, not from analysis, so starts and extents are inferred unless extent is declared. named_only keeps named functions; from starts at an address. Pages with offset, limit (up to 256) and next_offset; status partial means discovery left bytes undecoded. Cost: the function index is built on first use (bounded by budget_ms). Next: decompile, callers, or callees with an address."
+        description = "List a binary's functions in address order in ONE call, from a file path or a binary_id, without a sweep. Each row has address, end, size, extent, confidence, evidence and name when one is known. source is discovery_only: rows come from function discovery and the symbol, export, unwind and runtime tables, not from analysis, so starts and extents are inferred unless extent is declared. named_only keeps named functions; name and name_contains filter by name (ignore_case); from starts at an address. Pages with offset, limit (up to 256) and next_offset; status partial means discovery left bytes undecoded. Cost: the function index is built on first use (bounded by budget_ms). Next: decompile, callers, or callees with an address."
     )]
     async fn list_functions(
         &self,
@@ -10533,10 +10543,15 @@ impl Zword {
             limit: request.limit.unwrap_or(64),
             named_only: request.named_only,
             from,
+            name: request.name.clone(),
+            name_contains: request.name_contains.clone(),
+            ignore_case: request.ignore_case,
         };
         let arguments = json!({
             "offset": listing.offset, "limit": listing.limit,
             "named_only": listing.named_only, "from": request.from,
+            "name": request.name, "name_contains": request.name_contains,
+            "ignore_case": listing.ignore_case,
             "max_reply_bytes": budget,
         });
         self.one_call(
