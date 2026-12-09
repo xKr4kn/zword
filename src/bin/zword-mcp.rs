@@ -3928,11 +3928,11 @@ struct ListFunctionsRequest {
     named_only: bool,
     #[doc = " Hexadecimal address: start at the first function at or above it."]
     from: Option<String>,
-    #[doc = " Keep only functions whose name equals this one."]
+    #[doc = " Exact name."]
     name: Option<String>,
-    #[doc = " Keep only functions whose name contains this text."]
+    #[doc = " Name substring."]
     name_contains: Option<String>,
-    #[doc = " Match name and name_contains without regard to ASCII case."]
+    #[doc = " ASCII case-insensitive."]
     #[serde(default)]
     ignore_case: bool,
     #[doc = " JSON reply bytes. Defaults to 16384. Continue at next_offset."]
@@ -9085,7 +9085,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer decompile, which also saves the graph. Persist a bounded reachable-disassembly graph starting at a virtual address in a supported imported native executable such as Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32, or PlayStation 2 R5900 ELF32 EABI64. The graph and function boundaries are inferred. For a container member, pass image (a kext bundle id, dyld image or slice) or select the member first."
+        description = "Prefer decompile, which also saves the graph. Persist a bounded reachable-disassembly graph starting at a virtual address in a supported imported native executable such as Xbox XBE, PS-X EXE, little-endian MIPS-I ELF32 O32, or PlayStation 2 R5900 ELF32 EABI64. The graph and function boundaries are inferred. For a container member, pass image."
     )]
     async fn analyze_function(
         &self,
@@ -10013,7 +10013,7 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. For a container member, select it first (kernelcache_select_kext, dyld-select or macho-slice-select) and pass its binary_id; this read-only tool does not import."
+        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. For a container member, select it first and pass its binary_id."
     )]
     async fn instructions_at(
         &self,
@@ -10524,7 +10524,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List a binary's functions in address order in ONE call, from a file path or a binary_id, without a sweep. Each row has address, end, size, extent, confidence, evidence and name when one is known. source is discovery_only: rows come from function discovery and the symbol, export, unwind and runtime tables, not from analysis, so starts and extents are inferred unless extent is declared. named_only keeps named functions; name and name_contains filter by name (ignore_case); from starts at an address. Pages with offset, limit (up to 256) and next_offset; status partial means discovery left bytes undecoded. Cost: the function index is built on first use (bounded by budget_ms). Next: decompile, callers, or callees with an address."
+        description = "List a binary's functions in address order in ONE call, from a file path or a binary_id, without a sweep. Each row has address, end, size, extent, confidence, evidence and name when one is known. source is discovery_only: rows come from function discovery and the symbol, export, unwind and runtime tables, not from analysis, so starts and extents are inferred unless extent is declared. named_only keeps named functions; name filters by name; from starts at an address. Pages with offset, limit (up to 256) and next_offset; status partial means discovery left bytes undecoded. Cost: the function index is built on first use (bounded by budget_ms). Next: decompile, callers, or callees with an address."
     )]
     async fn list_functions(
         &self,
@@ -15692,9 +15692,17 @@ mod tests {
             );
             ensure!(reply["image_selection"]["container"] == "archive");
             ensure!(reply["image_selection"]["container_read_in_place"] == true);
+            // The fixture's entry returns a constant the renderer drops, so
+            // its empty rendered body is not a complete lift (issue #10):
+            // the member decompile still succeeds, it just says so.
             ensure!(
-                reply["status"] == "complete",
+                reply["status"] == "partial",
                 "member decompile failed: {reply}"
+            );
+            ensure!(reply["complete_text"] == false, "{reply}");
+            ensure!(
+                !reply["partial_reasons"].as_array().unwrap().is_empty(),
+                "{reply}"
             );
             ensure!(
                 !store_root
@@ -21742,8 +21750,10 @@ mod tests {
         // summaries in place of the full descriptions of the direct tools
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
-        // instructions_at and read_decompilation: 36,645.
-        assert!(bytes <= 32_050, "compact catalog grew to {bytes} bytes");
+        // instructions_at and read_decompilation: 36,645. The fork's
+        // list_functions name, name_contains and ignore_case schema fields:
+        // 32,233.
+        assert!(bytes <= 32_400, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
