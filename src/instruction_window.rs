@@ -206,6 +206,79 @@ pub fn instructions_at(image: &Image, address: u64, count: usize) -> Result<Inst
     decode_window(image, address, count, false)
 }
 
+/// Largest number of instructions [`before_start`] accepts.
+pub const MAX_INSTRUCTION_BEFORE: usize = 64;
+
+/// Where a window must start to include instructions before `address`.
+pub enum BeforeStart {
+    /// The window starts at `address` and carries `before` preceding rows.
+    Start { address: u64, before: usize },
+    /// The instruction set has no fixed instruction width, so stepping
+    /// backwards is ambiguous (x86, Thumb, compressed RISC-V, Xtensa, or a
+    /// Power ISA with prefixed 8-byte instructions). The caller should decode
+    /// forward from a known start instead of guessing.
+    UnsupportedWidth,
+}
+
+/// Compute the start address for a window that includes up to `before`
+/// instructions ahead of `address`.
+///
+/// Stepping backwards is only exact for a fixed-width instruction set, so the
+/// walk stops at the first address that is not file-backed executable memory
+/// and reports how many instructions it actually moved back.
+pub fn before_start(image: &Image, address: u64, before: usize) -> Result<BeforeStart> {
+    ensure!(
+        before <= MAX_INSTRUCTION_BEFORE,
+        "before must be between 0 and {MAX_INSTRUCTION_BEFORE}"
+    );
+    if before == 0 {
+        return Ok(BeforeStart::Start { address, before: 0 });
+    }
+    let Some(isa) = InstructionSet::for_image(image) else {
+        return Ok(BeforeStart::UnsupportedWidth);
+    };
+    let Some(width) = fixed_instruction_bytes(isa) else {
+        return Ok(BeforeStart::UnsupportedWidth);
+    };
+    let mut start = address;
+    let mut moved = 0;
+    while moved < before {
+        let Some(previous) = start.checked_sub(width as u64) else {
+            break;
+        };
+        if !image.is_executable_address(previous) {
+            break;
+        }
+        start = previous;
+        moved += 1;
+    }
+    Ok(BeforeStart::Start {
+        address: start,
+        before: moved,
+    })
+}
+
+/// The instruction width for instruction sets where every instruction is the
+/// same size, so an address can be stepped backwards exactly.
+fn fixed_instruction_bytes(isa: InstructionSet) -> Option<usize> {
+    match isa {
+        InstructionSet::Aarch64
+        | InstructionSet::Arm32(crate::arm32::ArmMode::Arm)
+        | InstructionSet::MipsI
+        | InstructionSet::R5900
+        | InstructionSet::Cell(_)
+        | InstructionSet::Mips(_)
+        | InstructionSet::Sparc(_) => Some(4),
+        InstructionSet::X86
+        | InstructionSet::X86_32
+        | InstructionSet::Arm32(crate::arm32::ArmMode::Thumb)
+        | InstructionSet::Riscv(_)
+        | InstructionSet::Power(_)
+        | InstructionSet::Avr
+        | InstructionSet::Xtensa => None,
+    }
+}
+
 /// Decode a bounded instruction window with optional exact integer immediates.
 pub fn decode_window(
     image: &Image,

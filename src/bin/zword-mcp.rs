@@ -3435,12 +3435,64 @@ struct InstructionsAtRequest {
     /// Sequential instructions, from 1 to 64. Defaults to 16.
     #[schemars(range(min = 1, max = 64))]
     count: Option<usize>,
+    /// Instructions to include before `address`, from 0 to 64. Stepping back
+    /// is exact only for a fixed-width instruction set (AArch64, ARM A32,
+    /// MIPS, SPARC, Cell); a variable-width decoder (x86, Thumb, compressed
+    /// RISC-V, Xtensa, prefixed Power) returns an unsupported status instead
+    /// of guessing a start. The reply then carries `anchor` and `before`.
+    #[schemars(range(min = 0, max = 64))]
+    before: Option<usize>,
     /// Include exact decimal values of decoded operands where supported.
     #[serde(default)]
     immediates: bool,
     /// Omit row size and zero source_index.
     #[serde(default)]
     compact: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ScanBranchesRequest {
+    /// Snapshot or selected image ID returned by an import or selection.
+    binary_id: String,
+    /// Target virtual address, hex or decimal. Omit to list every direct branch.
+    target: Option<String>,
+    /// Maximum sites returned, from 1 to 10000. Defaults to 512.
+    #[schemars(range(min = 1, max = 10000))]
+    max_sites: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ApplySymbolsRequest {
+    /// Snapshot or selected image ID returned by an import or selection.
+    binary_id: String,
+    /// Symbol file text: one `address name` per line, address in hex or
+    /// decimal. A kallsyms dump is the expected form.
+    symbols: String,
+    /// First row to return, from 0. Defaults to 0.
+    offset: Option<usize>,
+    /// Rows per page, from 1 to 4096. Defaults to 128.
+    #[schemars(range(min = 1, max = 4096))]
+    limit: Option<usize>,
+    /// Keep only entries whose bytes match a function prologue.
+    #[serde(default)]
+    verified_only: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StructLayoutRequest {
+    /// Snapshot or selected image ID returned by an import or selection.
+    binary_id: String,
+    /// Start address of the code to read, hex or decimal.
+    address: String,
+    /// Bytes to read, from 4 to 65536. Defaults to 4096.
+    #[schemars(range(min = 4, max = 65536))]
+    length: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MigSurfaceRequest {
+    /// Snapshot or selected image ID returned by an import or selection.
+    binary_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -10013,13 +10065,247 @@ impl Zword {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. For a container member, select it first (kernelcache_select_kext, dyld-select or macho-slice-select) and pass its binary_id; this read-only tool does not import."
+        description = "Report the shared store: root path, whether it exists and is writable, each top-level entry, and the object file count and bytes (bounded; `truncated` says the count stopped at the cap). Use it when an import, analysis or decompile fails with a store error, to tell a missing, read-only or half-initialized store from a bad input. Reads no artifact and needs no binary_id."
+    )]
+    async fn store_status(&self) -> CallToolResult {
+        self.run(Lane::Read, None, None, move |state, _| {
+            Ok(store_report(&state.store))
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "List the instructions that branch to an address, decoded from the code bytes alone: no function index, sweep or graph pin, so a call site inside an undiscovered function is still reported, and a kernel collection or fileset view is scanned like a plain Mach-O. Answers the question `callers` cannot when the graph is partial or the container is refused by the navigation layer. Direct A64 B and BL only: conditional and indirect transfers are out of scope. Omit target to list every direct branch. Rows carry address, target and kind (call or jump); truncated says max_sites stopped the scan."
+    )]
+    async fn scan_branches(
+        &self,
+        Parameters(request): Parameters<ScanBranchesRequest>,
+    ) -> CallToolResult {
+        let args = || {
+            let target = match request.target.as_deref() {
+                Some(text) => Some(parse_address(text)?),
+                None => None,
+            };
+            Ok::<_, anyhow::Error>((
+                normalize_id(&request.binary_id)?,
+                target,
+                bounded(request.max_sites, 512, 10_000, "max_sites")?,
+            ))
+        };
+        let (id, target, max_sites) = match args() {
+            Ok(args) => args,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let handle = tokio::runtime::Handle::current();
+            let image = native_view::ImageSource::resolve_observed(&path, |parent| {
+                handle.block_on(state.open_snapshot(parent))
+            })?
+            .open()?;
+            let report = zword::branch_scan::scan_image(&image, target, max_sites)?;
+            Ok(json!({
+                "binary_id": id,
+                "target": target.map(|address| format!("0x{address:x}")),
+                "sites": report
+                    .sites
+                    .iter()
+                    .map(|site| json!({
+                        "address": format!("0x{:x}", site.address),
+                        "target": format!("0x{:x}", site.target),
+                        "kind": match site.kind {
+                            zword::branch_scan::BranchKind::Call => "call",
+                            zword::branch_scan::BranchKind::Jump => "jump",
+                        },
+                    }))
+                    .collect::<Vec<_>>(),
+                "ranges": report.ranges,
+                "bytes": report.bytes,
+                "truncated": report.truncated,
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Parse an `address name` symbol file (a kallsyms dump), check every address against the image's own bytes, and page the result with a per-row state: entry when the bytes decode as a function prologue for the image architecture, unverified otherwise. A stripped dump lists string and data addresses beside real entries, so binding every line to a function is wrong; this keeps the evidence per row and reports duplicates and skipped lines. Pass verified_only to drop the rest, then annotate the verified rows with annotate (kind function_name). Reads no graph and needs no sweep."
+    )]
+    async fn apply_symbols(
+        &self,
+        Parameters(request): Parameters<ApplySymbolsRequest>,
+    ) -> CallToolResult {
+        let args = || {
+            ensure!(
+                request.symbols.len() <= 8 * 1024 * 1024,
+                "symbols text must be at most 8 MiB"
+            );
+            Ok::<_, anyhow::Error>((
+                normalize_id(&request.binary_id)?,
+                request.offset.unwrap_or(0),
+                bounded(request.limit, 128, 4096, "limit")?,
+            ))
+        };
+        let (id, offset, limit) = match args() {
+            Ok(args) => args,
+            Err(error) => return failure(error),
+        };
+        let verified_only = request.verified_only;
+        let text = request.symbols;
+        self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let handle = tokio::runtime::Handle::current();
+            let image = native_view::ImageSource::resolve_observed(&path, |parent| {
+                handle.block_on(state.open_snapshot(parent))
+            })?
+            .open()?;
+            let zword::kallsyms::ParseReport {
+                symbols,
+                duplicates,
+                skipped,
+            } = zword::kallsyms::parse_report(&text);
+            let rows = zword::kallsyms::verify_image(&image, symbols);
+            let verified = rows
+                .iter()
+                .filter(|row| matches!(row.state, zword::kallsyms::EntryState::Entry))
+                .count();
+            let selected: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    !verified_only || matches!(row.state, zword::kallsyms::EntryState::Entry)
+                })
+                .collect();
+            let total_selected = selected.len();
+            let page: Vec<_> = selected.iter().skip(offset).take(limit).collect();
+            let returned = page.len();
+            let next_offset = (offset + returned < total_selected).then_some(offset + returned);
+            Ok(json!({
+                "binary_id": id,
+                "total": rows.len(),
+                "verified": verified,
+                "unverified": rows.len() - verified,
+                "duplicates": duplicates,
+                "skipped": skipped,
+                "selected": total_selected,
+                "offset": offset,
+                "returned": returned,
+                "next_offset": next_offset,
+                "symbols": page
+                    .iter()
+                    .map(|row| json!({
+                        "address": format!("0x{:x}", row.symbol.address),
+                        "name": row.symbol.name,
+                        "state": row.state,
+                        "evidence": row.evidence,
+                    }))
+                    .collect::<Vec<_>>(),
+                "next": "Annotate verified rows with annotate (kind function_name); unverified rows are string or data addresses.",
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Recover field offsets from the memory accesses in a code range: group every A64 ldr/str (unsigned immediate and unscaled ldur/stur) by base register, with access width and read/write counts. Answers what a stripped function dereferences without a decompiler or a symbol: pass a function's address and length, then pair each base register with its argument register. Pre/post-index writeback and register-offset forms are not attributed, and a word that is data rather than code is counted like any other, so read the result as evidence about offsets, not proof of a structure. Needs no discovery, sweep or graph pin."
+    )]
+    async fn struct_layout(
+        &self,
+        Parameters(request): Parameters<StructLayoutRequest>,
+    ) -> CallToolResult {
+        let args = || {
+            Ok::<_, anyhow::Error>((
+                normalize_id(&request.binary_id)?,
+                parse_address(&request.address)?,
+                bounded(request.length, 4096, 64 * 1024, "length")?,
+            ))
+        };
+        let (id, address, length) = match args() {
+            Ok(args) => args,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let handle = tokio::runtime::Handle::current();
+            let image = native_view::ImageSource::resolve_observed(&path, |parent| {
+                handle.block_on(state.open_snapshot(parent))
+            })?
+            .open()?;
+            let report = zword::struct_layout::infer_image(&image, address, length)?;
+            Ok(json!({
+                "binary_id": id,
+                "address": format!("0x{address:x}"),
+                "bytes": length,
+                "instructions_scanned": report.instructions_scanned,
+                "layouts": report.layouts,
+                "next": "Offsets are register-relative; pair each base with the function's argument registers to name the structure.",
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "List the MIG subsystems and routines of a userland Mach-O image: the `mig_subsystem` records in __DATA/__const, decoded and named from symbols and printable strings. This is the userland counterpart of kernelcache view mig, which only reads a kernel collection. Each subsystem names a Mach service and each routine carries its stub address for decompile. The match is a heuristic on the record shape, so `note` states what was accepted; a non-Mach-O image returns an empty list with the reason. Needs no discovery, sweep or graph pin."
+    )]
+    async fn mig_surface(
+        &self,
+        Parameters(request): Parameters<MigSurfaceRequest>,
+    ) -> CallToolResult {
+        let id = match normalize_id(&request.binary_id) {
+            Ok(id) => id,
+            Err(error) => return failure(error),
+        };
+        self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
+            let path = path.context("missing verified snapshot")?;
+            let handle = tokio::runtime::Handle::current();
+            let image = native_view::ImageSource::resolve_observed(&path, |parent| {
+                handle.block_on(state.open_snapshot(parent))
+            })?
+            .open()?;
+            let surface = zword::mig_surface::scan(&image)?;
+            Ok(json!({
+                "binary_id": id,
+                "subsystems": surface
+                    .subsystems
+                    .iter()
+                    .map(|subsystem| json!({
+                        "name": subsystem.name,
+                        "address": format!("0x{:x}", subsystem.address),
+                        "routines": subsystem
+                            .routines
+                            .iter()
+                            .map(|routine| json!({
+                                "name": routine.name,
+                                "stub": format!("0x{:x}", routine.stub_address),
+                                "argc": routine.argc,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }))
+                    .collect::<Vec<_>>(),
+                "count": surface.subsystems.len(),
+                "note": surface.note,
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Decode up to 64 sequential native instructions of an imported binary or selected image at an instruction-boundary address. Rows have original bytes, file offset and disassembly. With compact, row size is half the hex string length and an absent source_index means source zero. Set immediates to include exact decimal values and operand widths on x86. Direct branches, calls and PC-relative operands add target and target_name with their source. Use decompile with instruction_limit and instruction_address for pseudocode and the original-byte window together. Needs no discovery, sweep or graph pin. Continue at next_address. Set before for up to 64 preceding instructions on a fixed-width ISA; the reply adds anchor and before, or before_status unsupported_width. For a container member, select it first (kernelcache_select_kext, dyld-select or macho-slice-select) and pass its binary_id; this read-only tool does not import."
     )]
     async fn instructions_at(
         &self,
         Parameters(request): Parameters<InstructionsAtRequest>,
     ) -> CallToolResult {
         let args = || {
+            let before = request.before.unwrap_or(0);
+            ensure!(
+                before <= zword::instruction_window::MAX_INSTRUCTION_BEFORE,
+                "before must be between 0 and {}",
+                zword::instruction_window::MAX_INSTRUCTION_BEFORE
+            );
             Ok::<_, anyhow::Error>((
                 normalize_id(&request.binary_id)?,
                 parse_address(&request.address)?,
@@ -10029,9 +10315,10 @@ impl Zword {
                     zword::instruction_window::MAX_INSTRUCTION_COUNT,
                     "count",
                 )?,
+                before,
             ))
         };
-        let (id, address, count) = match args() {
+        let (id, address, count, before) = match args() {
             Ok(args) => args,
             Err(error) => return failure(error),
         };
@@ -10039,8 +10326,15 @@ impl Zword {
         let compact = request.compact;
         self.run(Lane::Read, None, Some(id.clone()), move |state, path| {
             let path = path.context("missing verified snapshot")?;
-            let mut reply =
-                observed_instruction_window(state, &id, &path, address, count, include_immediates)?;
+            let mut reply = observed_instruction_window(
+                state,
+                &id,
+                &path,
+                address,
+                count,
+                before,
+                include_immediates,
+            )?;
             if compact && let Some(rows) = reply.get_mut("instructions") {
                 compact_instruction_rows(rows);
             }
@@ -13219,6 +13513,7 @@ fn observed_instruction_window(
     snapshot: &Path,
     address: u64,
     count: usize,
+    before: usize,
     include_immediates: bool,
 ) -> Result<Value> {
     let handle = tokio::runtime::Handle::current();
@@ -13226,8 +13521,39 @@ fn observed_instruction_window(
         handle.block_on(state.open_snapshot(parent))
     })?
     .open()?;
-    let mut window =
-        zword::instruction_window::decode_window(&image, address, count, include_immediates)?;
+    let (mut window, moved, before_status) =
+        match zword::instruction_window::before_start(&image, address, before)? {
+            zword::instruction_window::BeforeStart::Start {
+                address: start,
+                before: moved,
+            } => (
+                zword::instruction_window::decode_window(
+                    &image,
+                    start,
+                    moved + count,
+                    include_immediates,
+                )?,
+                moved,
+                "applied",
+            ),
+            // A variable-width decoder cannot be stepped backwards exactly, so
+            // the requested window is returned unchanged and the reply says
+            // why no earlier rows are present.
+            zword::instruction_window::BeforeStart::UnsupportedWidth => (
+                zword::instruction_window::decode_window(
+                    &image,
+                    address,
+                    count,
+                    include_immediates,
+                )?,
+                0,
+                "unsupported_width",
+            ),
+        };
+    if moved > 0 {
+        window.requested_count = count;
+        window.decode_start = "before_requested_address";
+    }
     let names_partial = window.has_nameable_targets() && {
         let names = decompile::callees::for_binary(&state.store, binary_id, Some(&image));
         zword::instruction_window::name_targets(&mut window, &names);
@@ -13241,6 +13567,13 @@ fn observed_instruction_window(
     let mut reply = serde_json::to_value(window)?;
     if names_partial {
         reply["target_names"] = json!("partial");
+    }
+    if before > 0 {
+        reply["anchor"] = json!(format!("0x{address:x}"));
+        reply["before"] = json!(moved);
+        if before_status == "unsupported_width" {
+            reply["before_status"] = json!("unsupported_width");
+        }
     }
     Ok(reply)
 }
@@ -13336,8 +13669,15 @@ fn addressed_instruction_evidence(
                 Err(_) => (anchor, 0, Some("graph_unavailable")),
             }
         };
-        let mut window =
-            observed_instruction_window(state, binary_id, &path, start, limit, include_immediates)?;
+        let mut window = observed_instruction_window(
+            state,
+            binary_id,
+            &path,
+            start,
+            limit,
+            0,
+            include_immediates,
+        )?;
         let anchor_text = format!("{anchor:#x}");
         if rows_before > 0 && window["instructions"][rows_before]["address"] != anchor_text {
             window = observed_instruction_window(
@@ -13346,6 +13686,7 @@ fn addressed_instruction_evidence(
                 &path,
                 anchor,
                 limit,
+                0,
                 include_immediates,
             )?;
             rows_before = 0;
@@ -14828,7 +15169,124 @@ fn failure(error: anyhow::Error) -> CallToolResult {
     } else {
         "failed"
     };
-    CallToolResult::structured_error(json!({"status": status, "message": message}))
+    let mut reply = json!({"status": status, "message": message});
+    reply["error"] = error_detail(&error);
+    CallToolResult::structured_error(reply)
+}
+
+/// Classify a failed call so a caller can tell a bad argument from a broken
+/// store without re-running it. [`public_error_message`] deliberately hides the
+/// chain; this keeps the class, the io error kind and the first source message.
+fn error_detail(error: &anyhow::Error) -> serde_json::Value {
+    let kind = if error
+        .downcast_ref::<decomp_store::StaleArtifact>()
+        .is_some()
+    {
+        "stale_artifact"
+    } else if error.chain().any(|cause| cause.is::<io::Error>()) {
+        "io"
+    } else if error.chain().any(|cause| cause.is::<serde_json::Error>()) {
+        "json"
+    } else {
+        "internal"
+    };
+    let mut detail = json!({ "kind": kind });
+    if let Some(io) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+    {
+        detail["io_kind"] = json!(format!("{:?}", io.kind()));
+        if let Some(code) = io.raw_os_error() {
+            detail["os_error"] = json!(code);
+        }
+    }
+    if let Some(source) = error.chain().nth(1) {
+        detail["cause"] = json!(source.to_string().chars().take(512).collect::<String>());
+    }
+    detail
+}
+
+/// Bounded description of the shared store for `store_status`.
+///
+/// The failure this answers is a store that exists but cannot be used: a
+/// missing `objects` directory, a read-only root, or a root holding someone
+/// else's stale tree. It reads metadata only, never an artifact.
+fn store_report(root: &Path) -> serde_json::Value {
+    let mut reply = json!({ "path": root.display().to_string() });
+    match std::fs::metadata(root) {
+        Ok(meta) => {
+            reply["exists"] = json!(true);
+            reply["writable"] = json!(!meta.permissions().readonly());
+        }
+        Err(error) => {
+            reply["exists"] = json!(false);
+            reply["error"] = json!(error.to_string());
+            return reply;
+        }
+    }
+    let mut entries = Vec::new();
+    let mut budget = 50_000_u64;
+    let mut object_files = 0_u64;
+    let mut object_bytes = 0_u64;
+    if let Ok(read) = std::fs::read_dir(root) {
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                let (files, bytes) = count_files(&entry.path(), &mut budget);
+                entries.push(json!({
+                    "name": name,
+                    "dir": true,
+                    "files": files,
+                    "bytes": bytes,
+                }));
+                if name == "objects" {
+                    object_files = files;
+                    object_bytes = bytes;
+                }
+            } else {
+                entries.push(json!({
+                    "name": name,
+                    "dir": false,
+                    "bytes": meta.len(),
+                }));
+            }
+        }
+    }
+    reply["entries"] = json!(entries);
+    reply["object_files"] = json!(object_files);
+    reply["object_bytes"] = json!(object_bytes);
+    reply["truncated"] = json!(budget == 0);
+    reply
+}
+
+/// Recursive file count and byte total under `root`, stopping when `budget`
+/// reaches zero so a large store cannot stall the call.
+fn count_files(root: &Path, budget: &mut u64) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let Ok(read) = std::fs::read_dir(root) else {
+        return (files, bytes);
+    };
+    for entry in read.flatten() {
+        if *budget == 0 {
+            return (files, bytes);
+        }
+        *budget -= 1;
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                let (inner_files, inner_bytes) = count_files(&entry.path(), budget);
+                files += inner_files;
+                bytes += inner_bytes;
+            }
+            Ok(meta) if meta.is_file() => {
+                files += 1;
+                bytes += meta.len();
+            }
+            _ => {}
+        }
+    }
+    (files, bytes)
 }
 
 fn native_preview_limits(request: NativePreviewLimits) -> Result<native_preview::PreviewLimits> {
@@ -15382,6 +15840,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn store_report_distinguishes_a_missing_root_and_counts_objects() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("zword-store-report-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(root.join("objects/aa")).unwrap();
+        std::fs::write(root.join("objects/aa/one"), b"12345").unwrap();
+        std::fs::write(root.join("path-cache"), b"x").unwrap();
+
+        let report = store_report(&root);
+        assert_eq!(report["exists"], true);
+        assert_eq!(report["object_files"], 1);
+        assert_eq!(report["object_bytes"], 5);
+        assert_eq!(report["truncated"], false);
+        assert!(
+            report["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "objects" && entry["dir"] == true)
+        );
+
+        let missing = store_report(&root.join("absent"));
+        assert_eq!(missing["exists"], false);
+        assert!(missing["error"].is_string());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn create_private_test_store(path: &Path) -> Result<()> {
         #[cfg(unix)]
@@ -16499,6 +16989,7 @@ mod tests {
                     binary_id: binary_id.clone(),
                     address: "0x1000".into(),
                     count: Some(2),
+                    before: None,
                     immediates: false,
                     compact: false,
                 }))
@@ -16522,6 +17013,7 @@ mod tests {
                 binary_id: binary_id.clone(),
                 address: "0x1000".into(),
                 count: Some(2),
+                before: None,
                 immediates: false,
                 compact: false,
             }))
@@ -16628,6 +17120,7 @@ mod tests {
                     binary_id: id.to_owned(),
                     address: address.to_owned(),
                     count: Some(count),
+                    before: None,
                     immediates: false,
                     compact: false,
                 }))
@@ -20919,6 +21412,7 @@ mod tests {
         assert_eq!(
             named(|hints| hints.read_only_hint),
             [
+                "apply_symbols",
                 "cil_sweep_progress",
                 "dex_sweep_progress",
                 "discover_tools",
@@ -20930,6 +21424,7 @@ mod tests {
                 "invoke_read_tool",
                 "jvm_sweep_progress",
                 "list_store",
+                "mig_surface",
                 "preparation_status",
                 "read_android_jni_binding",
                 "read_apfs_directory",
@@ -20974,9 +21469,12 @@ mod tests {
                 "read_wasm_function",
                 "read_wasm_sweep",
                 "render_android_jni",
+                "scan_branches",
                 "scan_ps_tim",
                 "scan_ps_vag",
                 "search_source",
+                "store_status",
+                "struct_layout",
                 "sweep_job_status",
                 "sweep_progress",
                 "wasm_sweep_progress",
@@ -21297,6 +21795,7 @@ mod tests {
                     binary_id: reply["binary_id"].as_str().unwrap().to_owned(),
                     address: "0x1000".into(),
                     count: Some(1),
+                    before: None,
                     immediates: false,
                     compact: false,
                 }))
