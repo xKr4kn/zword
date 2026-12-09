@@ -1,0 +1,152 @@
+name: Fork CI
+
+# Fork-owned gate for xKr4kn/zword. Upstream's ci.yml, release.yml and
+# supply-chain.yml stay in the tree untouched (this fork rebases onto
+# sai2fast/zword, so editing them would conflict on every rebase) and are
+# disabled in this repository's Actions settings. This file is the only
+# active workflow on the fork.
+#
+# Every `uses:` is pinned to a full commit SHA, taken from upstream's ci.yml.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  RUST_TOOLCHAIN: "1.98.1"
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is Apple silicon (arm64), the fork's primary platform.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-check
+          cache-on-failure: "true"
+      # Catches test-only initializers and cfg(test) code that a
+      # `cargo check --bin` gate misses (the E0063 class).
+      - name: Compile every target
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-test
+          cache-on-failure: "true"
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked --all-targets -j 1
+      - name: Build (macOS)
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --all-targets
+      - name: Test (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked --no-fail-fast -j 1
+      - name: Test (macOS)
+        if: runner.os != 'Linux'
+        run: cargo test --release --locked --no-fail-fast
+      - name: Worker isolation hooks
+        run: cargo test --locked --test worker_isolation
+      - name: Version reports the commit
+        shell: bash
+        run: |
+          cargo run --release --locked --bin zword -- --version
+          cargo run --release --locked --bin zword -- --version | grep -q "commit ${GITHUB_SHA:0:12}"
+      - name: Exploit mitigations of the built executables
+        shell: bash
+        run: python scripts/release_hardening.py check target/release/zword target/release/zword-mcp
+
+  hostile:
+    name: hostile inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-hostile
+          cache-on-failure: "true"
+      - name: Seed
+        run: echo "ZWORD_HOSTILE_SEED=${GITHUB_RUN_ID}" >> "$GITHUB_ENV"
+      - name: Hostile inputs and store corruption
+        run: cargo test --release --locked --test hostile_inputs --test store_corruption
+
+  fork-ci-gate:
+    name: fork-ci-gate
+    if: always()
+    needs: [fmt, check, test, hostile]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Aggregate
+        shell: bash
+        run: |
+          for r in "${{ needs.fmt.result }}" "${{ needs.check.result }}" "${{ needs.test.result }}" "${{ needs.hostile.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "fork-ci failed: fmt=${{ needs.fmt.result }} check=${{ needs.check.result }} test=${{ needs.test.result }} hostile=${{ needs.hostile.result }}"
+              exit 1
+            fi
+          done
