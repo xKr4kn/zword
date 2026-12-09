@@ -34,6 +34,7 @@ pub mod ar_archive;
 mod arm32;
 pub mod artifact;
 pub mod batch_pack;
+pub mod branch_scan;
 pub mod callee_effects;
 #[cfg(target_os = "macos")]
 pub mod macos_path_trust;
@@ -123,6 +124,7 @@ mod jvm_ops;
 mod jvm_pseudocode;
 pub mod jvm_store;
 pub mod jvm_sweep;
+pub mod kallsyms;
 pub mod kernel_fixups;
 pub mod kernel_query;
 pub mod kernel_symbols;
@@ -137,6 +139,7 @@ pub mod macho_fileset;
 pub mod macho_fixups;
 mod macho_unwind;
 pub mod mcp_json;
+pub mod mig_surface;
 mod mips;
 mod mips_ir;
 pub mod orbis_pkg;
@@ -197,6 +200,7 @@ pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod store;
+pub mod struct_layout;
 pub mod strings;
 pub mod sweep;
 mod sweep_results;
