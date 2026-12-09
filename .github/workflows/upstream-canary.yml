@@ -1,0 +1,45 @@
+name: Upstream canary
+
+# Nightly check that the fork still rebases cleanly onto sai2fast/zword.
+# The fork's active workflows are this file and fork-ci.yml; upstream's own
+# ci.yml, release.yml and supply-chain.yml stay untouched (the fork rebases
+# onto them) and disabled in this repository's Actions settings.
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-rebase:
+    name: upstream-rebase
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/sai2fast/zword.git
+          git fetch --no-tags upstream main
+      - name: Show the incoming upstream commits
+        run: |
+          base=$(git merge-base HEAD upstream/main)
+          echo "merge-base: $base"
+          git log --oneline "$base..upstream/main" | head -20
+      - name: Rebase dry-run (conflict detection)
+        run: |
+          # --write-tree materialises the merge in the object DB without
+          # touching the worktree; a non-zero exit means a conflict the fork
+          # must resolve before the next rebase.
+          if git merge-tree --write-tree HEAD upstream/main >/tmp/merged; then
+            echo "rebase clean onto upstream/main"
+          else
+            echo "REBASE CONFLICT onto upstream/main"
+            exit 1
+          fi

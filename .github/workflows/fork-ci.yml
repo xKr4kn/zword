@@ -49,10 +49,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple silicon (arm64), the fork's primary platform.
-        os: [ubuntu-latest, macos-latest]
+        # GitHub-hosted macOS runners are not available to this private repo:
+        # the macOS legs queue with no runner and are cancelled after ~15m
+        # (runs 48332292231, 48336918312, 48337853281, 48338284862 all show
+        # runner_name empty and no steps). macOS is verified by the local
+        # pre-push gate on the dev machine; restore macos-latest once a macOS
+        # runner (billing minutes or self-hosted) is available.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -74,7 +79,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runners are unavailable to this private repo; see the check
+        # job's matrix comment.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -91,18 +98,10 @@ jobs:
         with:
           key: fork-test
           cache-on-failure: "true"
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
+      - name: Build
         run: cargo build --release --locked --all-targets -j 1
-      - name: Build (macOS)
-        if: runner.os != 'Linux'
-        run: cargo build --release --locked --all-targets
-      - name: Test (Linux)
-        if: runner.os == 'Linux'
+      - name: Test
         run: cargo test --release --locked --no-fail-fast -j 1
-      - name: Test (macOS)
-        if: runner.os != 'Linux'
-        run: cargo test --release --locked --no-fail-fast
       - name: Worker isolation hooks
         run: cargo test --locked --test worker_isolation
       - name: Version reports the commit
